@@ -1,78 +1,246 @@
 """
-generate_test_images.py
-Generates the test images:
-  - data/mri/   : 10 real T1 slices (skimage.data.brain)
-  - data/fruits/: Wikimedia Commons download + synthetic fallback (PIL)
+generate_test_images.py — (Re)generates the images in data/.
+
+  data/mri/       10 axial T1 slices from skimage.data.brain() (no network)
+  data/synthetic/ a synthetic disc, always available, used as an offline demo
+  data/fruits/    photographs downloaded from Wikimedia Commons
+
+Every downloaded file is downscaled to keep the repository light, and its
+author and licence are fetched from the Commons API and written to
+data/ATTRIBUTIONS.md. The CC BY / CC BY-SA licences used by these photographs
+*require* attribution, so redistributing them without that file would not be
+compliant.
+
+Usage
+-----
+    python generate_test_images.py            # everything
+    python generate_test_images.py --offline  # skip the downloads
 """
-import sys
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 import numpy as np
 from skimage import data as skdata
 from skimage.io import imsave
+from skimage.transform import resize
 
 ROOT = Path(__file__).parent / "data"
 ROOT_MRI = ROOT / "mri"
 ROOT_FRUITS = ROOT / "fruits"
-ROOT_MRI.mkdir(parents=True, exist_ok=True)
-ROOT_FRUITS.mkdir(parents=True, exist_ok=True)
+ROOT_SYNTHETIC = ROOT / "synthetic"
+ATTRIBUTIONS = ROOT / "ATTRIBUTIONS.md"
 
-# -- MRI --------------------------------------------------------------------
-# skimage.data.brain() : 10 axial T1 slices of a human brain (256x256, uint8)
-print("=== MRI (skimage.data.brain) ===")
-brain_vol = skdata.brain()   # shape (10, 256, 256)
-for i, slc in enumerate(brain_vol):
-    out = ROOT_MRI / f"brain_axial_{i:02d}.png"
-    imsave(str(out), slc)
-    print(f"  {out.name}  {slc.shape}  OK")
+# Largest side of the stored photographs. The pixel graph has one node per
+# pixel, so multi-megapixel sources are neither needed nor wanted here.
+MAX_SIZE = 1024
 
-# -- Fruits -------------------------------------------------------------------
-FRUIT_URLS = {
-    "apple.jpg":
-        "https://upload.wikimedia.org/wikipedia/commons/1/15/Red_Apple.jpg",
-    "banana.jpg":
-        "https://upload.wikimedia.org/wikipedia/commons/8/8a/Banana-Chocolate-Chip-Cookies-101.jpg",
-    "orange.jpg":
-        "https://upload.wikimedia.org/wikipedia/commons/c/c4/Orange-Fruit-Pieces.jpg",
-    "strawberry.jpg":
-        "https://upload.wikimedia.org/wikipedia/commons/2/29/PerfectStrawberry.jpg",
-    "lemon.jpg":
-        "https://upload.wikimedia.org/wikipedia/commons/b/b4/Lemons.jpg",
+COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+HEADERS = {"User-Agent": "shortest-path-imaging/1.0 (educational project)"}
+
+# Wikimedia Commons file names (not raw URLs: the API resolves them, which
+# keeps the licence metadata and the download in sync).
+FRUIT_FILES = {
+    "apple.jpg": "Red Apple.jpg",
+    "banana.jpg": "Banana-Single.jpg",
+    "orange.jpg": "Orange-Fruit-Pieces.jpg",
+    "strawberry.jpg": "PerfectStrawberry.jpg",
+    "lemon.jpg": "Lemons.jpg",
 }
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0"}
 
-print("\n=== Fruits (Wikimedia Commons) ===")
-for fname, url in FRUIT_URLS.items():
-    dest = ROOT_FRUITS / fname
-    try:
-        req = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=20) as r, open(dest, "wb") as f:
-            data = r.read()
-            f.write(data)
-        size_kb = dest.stat().st_size // 1024
-        if size_kb < 2:
-            raise ValueError(f"File too small ({size_kb} KB) — likely an HTML error page")
-        print(f"  {dest.name}  {size_kb} KB  OK")
-    except Exception as exc:
-        print(f"  {dest.name}  FAILED ({exc})")
-        # Fallback: synthetic colored image with a disc (robustness test)
-        _img = np.ones((256, 256, 3), dtype=np.uint8) * 240  # light background
-        rr, cc = np.ogrid[:256, :256]
-        mask = (rr - 128) ** 2 + (cc - 128) ** 2 < 90 ** 2
-        # color chosen per fruit
-        colors = {
-            "apple.jpg":      [200,  30,  30],
-            "banana.jpg":     [230, 220,  30],
-            "orange.jpg":     [230, 120,  20],
-            "strawberry.jpg": [210,  40,  60],
-            "lemon.jpg":      [230, 230,  50],
+def _strip_html(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", str(text)).strip()
+
+
+def fetch_commons_metadata(titles: list[str]) -> dict[str, dict]:
+    """
+    Returns {file title: {url, licence, author, description_url}} from the API.
+
+    `url` points at a MAX_SIZE-wide thumbnail rather than the original file:
+    Wikimedia rate-limits bulk downloads of full-resolution originals, and
+    this project has no use for them.
+    """
+    query = urllib.parse.urlencode(
+        {
+            "action": "query",
+            "format": "json",
+            "prop": "imageinfo",
+            "iiprop": "url|extmetadata",
+            "iiurlwidth": str(MAX_SIZE),
+            "titles": "|".join(f"File:{t}" for t in titles),
         }
-        _img[mask] = colors.get(fname, [150, 150, 150])
-        imsave(str(dest), _img)
-        print(f"    -> synthetic image generated as fallback")
+    )
+    request = urllib.request.Request(f"{COMMONS_API}?{query}", headers=HEADERS)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.load(response)
 
-print("\nDone.")
-print(f"  MRI    : {len(list(ROOT_MRI.iterdir()))} files in {ROOT_MRI}")
-print(f"  Fruits : {len(list(ROOT_FRUITS.iterdir()))} files in {ROOT_FRUITS}")
+    metadata = {}
+    for page in payload.get("query", {}).get("pages", {}).values():
+        info = page.get("imageinfo")
+        if not info:
+            continue
+        extra = info[0].get("extmetadata", {})
+        metadata[page["title"].removeprefix("File:")] = {
+            # thumburl is a server-side rendition capped at MAX_SIZE; falling
+            # back to the original only if the thumbnailer declines.
+            "url": info[0].get("thumburl") or info[0]["url"],
+            "description_url": info[0].get("descriptionurl", ""),
+            "licence": _strip_html(extra.get("LicenseShortName", {}).get("value", "unknown")),
+            "author": _strip_html(extra.get("Artist", {}).get("value", "unknown")),
+        }
+    return metadata
+
+
+def _read_url(url: str, attempts: int = 4) -> bytes:
+    """Fetches a URL, retrying with a growing pause on HTTP 429 (rate limit)."""
+    for attempt in range(1, attempts + 1):
+        request = urllib.request.Request(url, headers=HEADERS)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            if error.code != 429 or attempt == attempts:
+                raise
+            pause = 2**attempt
+            print(f"    rate-limited, retrying in {pause}s...")
+            time.sleep(pause)
+    raise RuntimeError("unreachable")
+
+
+def download_and_shrink(url: str, destination: Path) -> None:
+    """Downloads an image and stores it downscaled to MAX_SIZE."""
+    destination.write_bytes(_read_url(url))
+
+    from skimage.io import imread
+
+    image = imread(destination)
+    longest = max(image.shape[:2])
+    if longest > MAX_SIZE:
+        scale = MAX_SIZE / longest
+        shape = (round(image.shape[0] * scale), round(image.shape[1] * scale))
+        image = resize(image, shape, anti_aliasing=True, preserve_range=True)
+        imsave(destination, image.astype(np.uint8), quality=92)
+
+
+def write_attributions(entries: dict[str, dict]) -> None:
+    """Writes data/ATTRIBUTIONS.md, required by the CC BY / CC BY-SA licences."""
+    lines = [
+        "# Image credits",
+        "",
+        "Generated by `generate_test_images.py`. Do not edit by hand.",
+        "",
+        "## data/mri/",
+        "",
+        "`brain_axial_*.png` — 10 axial T1 slices from `skimage.data.brain()`,",
+        "a subset of the University of North Carolina Volume Rendering Test Data Set.",
+        "See the scikit-image documentation for the full provenance.",
+        "",
+        "## data/synthetic/",
+        "",
+        "`disc.png` — generated locally by this script. No third-party rights.",
+        "",
+        "## data/fruits/",
+        "",
+        "Photographs from Wikimedia Commons, downscaled to "
+        f"{MAX_SIZE} px on the largest side.",
+        "The licences below require attribution; keep this file with the images.",
+        "",
+        "| File | Source | Author | Licence |",
+        "|------|--------|--------|---------|",
+    ]
+    for local_name, meta in sorted(entries.items()):
+        lines.append(
+            f"| `{local_name}` | [{meta['title']}]({meta['description_url']}) "
+            f"| {meta['author']} | {meta['licence']} |"
+        )
+    lines.append("")
+    ATTRIBUTIONS.write_text("\n".join(lines), encoding="utf-8")
+    print(f"\n  Credits written -> {ATTRIBUTIONS}")
+
+
+def generate_mri() -> None:
+    print("=== MRI (skimage.data.brain) ===")
+    ROOT_MRI.mkdir(parents=True, exist_ok=True)
+    for i, slice_ in enumerate(skdata.brain()):
+        out = ROOT_MRI / f"brain_axial_{i:02d}.png"
+        imsave(str(out), slice_)
+        print(f"  {out.name}  {slice_.shape}  OK")
+
+
+def generate_synthetic() -> None:
+    """A disc on a flat background: an exact circular contour to check against."""
+    print("\n=== Synthetic (offline) ===")
+    ROOT_SYNTHETIC.mkdir(parents=True, exist_ok=True)
+    size = 256
+    image = np.full((size, size), 240, dtype=np.uint8)
+    rows, cols = np.ogrid[:size, :size]
+    disc = (rows - size // 2) ** 2 + (cols - size // 2) ** 2 < 90**2
+    image[disc] = 60
+    out = ROOT_SYNTHETIC / "disc.png"
+    imsave(str(out), image)
+    print(f"  {out.name}  {image.shape}  OK")
+
+
+def generate_fruits() -> None:
+    print("\n=== Fruits (Wikimedia Commons) ===")
+    ROOT_FRUITS.mkdir(parents=True, exist_ok=True)
+
+    try:
+        metadata = fetch_commons_metadata(list(FRUIT_FILES.values()))
+    except Exception as exc:  # noqa: BLE001 - network failures are expected offline
+        print(f"  Commons API unreachable ({exc}). Skipping the downloads.")
+        print("  The images already in data/fruits/ are left untouched.")
+        return
+
+    entries = {}
+    for local_name, title in FRUIT_FILES.items():
+        meta = metadata.get(title)
+        if meta is None:
+            print(f"  {local_name}  SKIPPED (no such file on Commons: {title})")
+            continue
+        try:
+            download_and_shrink(meta["url"], ROOT_FRUITS / local_name)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  {local_name}  FAILED ({exc})")
+            if (ROOT_FRUITS / local_name).exists():
+                # Keep crediting the copy already on disk: same source.
+                entries[local_name] = {**meta, "title": title}
+            continue
+        size_kb = (ROOT_FRUITS / local_name).stat().st_size // 1024
+        print(f"  {local_name}  {size_kb} KB  {meta['licence']}  OK")
+        entries[local_name] = {**meta, "title": title}
+        time.sleep(1)  # stay well under the Commons rate limit
+
+    if entries:
+        write_attributions(entries)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--offline", action="store_true",
+        help="Skip the Wikimedia downloads (MRI and synthetic images only).",
+    )
+    args = parser.parse_args()
+
+    generate_mri()
+    generate_synthetic()
+    if args.offline:
+        print("\n=== Fruits skipped (--offline) ===")
+    else:
+        generate_fruits()
+
+    print("\nDone.")
+
+
+if __name__ == "__main__":
+    main()
