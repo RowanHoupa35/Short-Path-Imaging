@@ -1,0 +1,20 @@
+# Tooling configuration.
+#
+# The project is a runnable application, not a distributable library, so there
+# is deliberately no [project] / [build-system] table here: `src/` is imported
+# from the repository root (see `pythonpath` below), never installed.
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+# Makes `src` importable from the repository root, whatever directory pytest
+# is invoked from. Replaces the former conftest.py sys.path hack.
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
