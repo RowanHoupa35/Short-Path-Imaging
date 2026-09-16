@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from scipy.sparse.csgraph import dijkstra as scipy_dijkstra
 
-from src.graph_builder import build_graph, pixel_to_node, node_to_pixel
+from src.graph_builder import build_graph, node_to_pixel, pixel_to_node
 
 
 def test_pixel_to_node_and_back_roundtrip():

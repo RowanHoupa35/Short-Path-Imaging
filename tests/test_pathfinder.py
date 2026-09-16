@@ -2,12 +2,18 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from src.graph_builder import build_graph
+from src.graph_builder import build_graph, pixel_to_node
 from src.pathfinder import (
+    check_pixel,
+    dijkstra_from,
     find_path,
     find_path_multipoint,
-    straight_line_path,
+    mean_pixel_cost,
     path_cost,
+    path_edge_cost,
+    path_from_predecessors,
+    straight_line_multipoint,
+    straight_line_path,
 )
 
 
@@ -90,3 +96,146 @@ def test_find_path_multipoint_requires_at_least_two_waypoints():
     graph = build_graph(np.ones((2, 2)), connectivity=4)
     with pytest.raises(ValueError):
         find_path_multipoint(graph, [(0, 0)], (2, 2))
+
+
+# ---------------------------------------------------------------------------
+# Bounds checking
+# ---------------------------------------------------------------------------
+
+
+def test_check_pixel_accepts_in_bounds():
+    check_pixel((0, 0), (4, 5))
+    check_pixel((3, 4), (4, 5))
+
+
+@pytest.mark.parametrize("pixel", [(-1, 0), (0, -1), (4, 0), (0, 5), (4, 5)])
+def test_check_pixel_rejects_out_of_bounds(pixel):
+    with pytest.raises(ValueError, match="outside the image bounds"):
+        check_pixel(pixel, (4, 5))
+
+
+def test_find_path_rejects_column_equal_to_width():
+    """Column W of row r has the same linear index as (r+1, 0): without an
+    explicit bounds check it would silently return a wrong path."""
+    H, W = 4, 4
+    graph = build_graph(np.ones((H, W)), connectivity=4)
+
+    with pytest.raises(ValueError, match="outside the image bounds"):
+        find_path(graph, (1, 1), (1, W), (H, W))
+
+
+# ---------------------------------------------------------------------------
+# Reusable search tree (live-wire)
+# ---------------------------------------------------------------------------
+
+
+def test_path_from_predecessors_matches_find_path():
+    rng = np.random.default_rng(1)
+    cost_map = rng.uniform(0.1, 1.0, size=(12, 12))
+    graph = build_graph(cost_map, connectivity=8)
+    src = (0, 0)
+
+    _, predecessors = dijkstra_from(graph, src, (12, 12))
+
+    # One Dijkstra run must serve every destination.
+    for dst in [(11, 11), (0, 11), (11, 0), (5, 7)]:
+        assert path_from_predecessors(predecessors, src, dst, (12, 12)) == find_path(
+            graph, src, dst, (12, 12)
+        )
+
+
+def test_dijkstra_from_returns_tree_covering_all_nodes():
+    H, W = 5, 6
+    graph = build_graph(np.ones((H, W)), connectivity=8)
+
+    dist, predecessors = dijkstra_from(graph, (2, 3), (H, W))
+
+    assert dist.shape == (H * W,)
+    assert predecessors.shape == (H * W,)
+    assert not np.isinf(dist).any()  # grid graph is fully connected
+
+
+def test_path_from_predecessors_to_source_is_single_pixel():
+    graph = build_graph(np.ones((4, 4)), connectivity=4)
+    _, predecessors = dijkstra_from(graph, (1, 1), (4, 4))
+
+    assert path_from_predecessors(predecessors, (1, 1), (1, 1), (4, 4)) == [(1, 1)]
+
+
+# ---------------------------------------------------------------------------
+# Cost metrics
+# ---------------------------------------------------------------------------
+
+
+def test_path_edge_cost_sums_edge_weights():
+    cost_map = np.array([[0.2, 0.8], [0.4, 0.6]])
+    path = [(0, 0), (0, 1)]
+
+    assert path_edge_cost(cost_map, path) == pytest.approx((0.2 + 0.8) / 2)
+
+
+def test_path_edge_cost_applies_diagonal_weight():
+    cost_map = np.full((2, 2), 0.5)
+    path = [(0, 0), (1, 1)]
+
+    assert path_edge_cost(cost_map, path, diagonal_weight=2.0) == pytest.approx(1.0)
+
+
+def test_path_edge_cost_of_single_pixel_is_zero():
+    assert path_edge_cost(np.ones((3, 3)), [(1, 1)]) == 0.0
+
+
+def test_path_edge_cost_matches_dijkstra_distance():
+    """The metric reported to the user must be the one Dijkstra minimizes."""
+    rng = np.random.default_rng(2)
+    cost_map = rng.uniform(0.1, 1.0, size=(10, 10))
+    graph = build_graph(cost_map, connectivity=8)
+    src, dst = (0, 0), (9, 9)
+
+    dist, _ = dijkstra_from(graph, src, (10, 10))
+    path = find_path(graph, src, dst, (10, 10))
+
+    assert path_edge_cost(cost_map, path) == pytest.approx(dist[pixel_to_node(*dst, 10)])
+
+
+def test_mean_pixel_cost_is_length_independent():
+    cost_map = np.full((4, 4), 0.25)
+    short = [(0, 0), (0, 1)]
+    long = [(0, 0), (0, 1), (0, 2), (0, 3)]
+
+    assert mean_pixel_cost(cost_map, short) == pytest.approx(0.25)
+    assert mean_pixel_cost(cost_map, long) == pytest.approx(0.25)
+
+
+def test_mean_pixel_cost_of_empty_path_is_zero():
+    assert mean_pixel_cost(np.ones((2, 2)), []) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Naive multi-waypoint baseline
+# ---------------------------------------------------------------------------
+
+
+def test_straight_line_multipoint_chains_segments():
+    path = straight_line_multipoint([(0, 0), (0, 2), (0, 4)])
+
+    assert path == [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]
+
+
+def test_straight_line_multipoint_does_not_duplicate_junctions():
+    path = straight_line_multipoint([(0, 0), (3, 3), (6, 0)])
+
+    assert path.count((3, 3)) == 1
+
+
+def test_straight_line_multipoint_requires_two_points():
+    with pytest.raises(ValueError):
+        straight_line_multipoint([(0, 0)])
+
+
+def test_straight_line_multipoint_visits_every_waypoint():
+    waypoints = [(0, 0), (4, 2), (2, 7), (9, 9)]
+    path = straight_line_multipoint(waypoints)
+
+    for waypoint in waypoints:
+        assert waypoint in path

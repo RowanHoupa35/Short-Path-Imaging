@@ -1,7 +1,12 @@
 import numpy as np
 import pytest
 
-from src.cost_map import compute_gradient_map, compute_cost_map, load_image
+from src.cost_map import (
+    compute_cost_map,
+    compute_gradient_map,
+    downscale_to_max_size,
+    load_image,
+)
 
 
 def _step_image(size: int = 20) -> np.ndarray:
@@ -93,3 +98,72 @@ def test_load_image_returns_normalized_grayscale(tmp_path):
     assert gray.shape == (16, 16)
     assert gray.min() >= 0.0
     assert gray.max() <= 1.0
+
+
+def test_downscale_to_max_size_shrinks_largest_side():
+    img = np.zeros((400, 200))
+    resized, scale = downscale_to_max_size(img, max_size=100)
+
+    assert max(resized.shape) == 100
+    assert resized.shape == (100, 50)
+    assert scale == pytest.approx(0.25)
+
+
+def test_downscale_to_max_size_is_noop_for_small_images():
+    img = _step_image(size=20)
+    resized, scale = downscale_to_max_size(img, max_size=100)
+
+    assert scale == 1.0
+    assert resized is img
+
+
+def test_downscale_to_max_size_disabled_by_zero():
+    img = np.zeros((400, 200))
+    resized, scale = downscale_to_max_size(img, max_size=0)
+
+    assert scale == 1.0
+    assert resized.shape == img.shape
+
+
+def test_downscale_keeps_values_in_range():
+    img = _step_image(size=300)
+    resized, _ = downscale_to_max_size(img, max_size=64)
+
+    assert resized.min() >= 0.0
+    assert resized.max() <= 1.0
+
+
+def test_downscale_never_produces_empty_image():
+    img = np.zeros((1000, 3))
+    resized, _ = downscale_to_max_size(img, max_size=10)
+
+    assert resized.shape[0] >= 1 and resized.shape[1] >= 1
+
+
+def test_load_image_handles_rgba(tmp_path):
+    from skimage.io import imsave
+
+    rgba = np.zeros((16, 16, 4), dtype=np.uint8)
+    rgba[..., 3] = 255
+    rgba[:, 8:, 0] = 255
+    path = tmp_path / "rgba.png"
+    imsave(str(path), rgba)
+
+    gray = load_image(str(path))
+
+    assert gray.shape == (16, 16)
+    assert 0.0 <= gray.min() <= gray.max() <= 1.0
+
+
+def test_load_image_handles_16bit_grayscale(tmp_path):
+    from skimage.io import imsave
+
+    img = np.linspace(0, 65535, 256 * 256, dtype=np.uint16).reshape(256, 256)
+    path = tmp_path / "gray16.png"
+    imsave(str(path), img)
+
+    gray = load_image(str(path))
+
+    assert gray.shape == (256, 256)
+    assert gray.max() <= 1.0
+    assert gray.min() >= 0.0
