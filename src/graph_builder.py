@@ -11,9 +11,10 @@ Weighting convention:
 This makes the cost symmetric and accounts for both endpoints of each edge.
 """
 
+from __future__ import annotations
+
 import numpy as np
 from scipy import sparse
-
 
 # Neighbor offsets, one direction per undirected edge pair
 # (the graph is used with directed=False in scipy_dijkstra, which accepts
@@ -23,14 +24,22 @@ _NEIGHBORS_8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1)]
 
 _NEIGHBORS_4 = [(-1, 0), (0, -1)]
 
+DIAGONAL_WEIGHT = 1.4142  # sqrt(2), the Euclidean step between diagonal pixels
+
 
 def build_graph(
     cost_map: np.ndarray,
     connectivity: int = 8,
-    diagonal_weight: float = 1.4142,  # sqrt(2) for diagonal edges
+    diagonal_weight: float = DIAGONAL_WEIGHT,
 ) -> sparse.csr_matrix:
     """
     Builds the weighted grid graph from a cost map.
+
+    For every neighbor offset the set of valid source pixels is a rectangle,
+    so edges are generated with plain array slicing instead of a boolean mask
+    over the whole image, and the three COO arrays are preallocated once
+    instead of being concatenated. Both choices matter: a 8 Mpx image yields
+    32 M edges, where each avoided temporary array costs hundreds of MB.
 
     Parameters
     ----------
@@ -56,51 +65,53 @@ def build_graph(
 
     neighbors = _NEIGHBORS_8 if connectivity == 8 else _NEIGHBORS_4
 
-    rows = []
-    cols = []
-    data = []
-
-    # Pre-flattening for fast access to the costs
-    cost_flat = cost_map.ravel()
-
+    # For each offset, the valid source pixels form a rectangle [r0:r1, c0:c1].
+    spans = []
+    total_edges = 0
     for dr, dc in neighbors:
-        is_diag = (dr != 0 and dc != 0)
+        r0, r1 = max(0, -dr), H - max(0, dr)
+        c0, c1 = max(0, -dc), W - max(0, dc)
+        count = max(0, r1 - r0) * max(0, c1 - c0)
+        spans.append((dr, dc, r0, r1, c0, c1, count))
+        total_edges += count
 
-        # Source indices: all pixels
-        r_src = np.arange(H)
-        c_src = np.arange(W)
-        R_src, C_src = np.meshgrid(r_src, c_src, indexing="ij")
+    # int32 halves the index memory; int64 only kicks in beyond 2^31 pixels.
+    index_dtype = np.int32 if N <= np.iinfo(np.int32).max else np.int64
 
-        # Destination indices
-        R_dst = R_src + dr
-        C_dst = C_src + dc
+    rows = np.empty(total_edges, dtype=index_dtype)
+    cols = np.empty(total_edges, dtype=index_dtype)
+    data = np.empty(total_edges, dtype=np.float64)
 
-        # Mask of pixels whose neighbor lies within the image
-        valid = (
-            (R_dst >= 0) & (R_dst < H) &
-            (C_dst >= 0) & (C_dst < W)
+    pos = 0
+    for dr, dc, r0, r1, c0, c1, count in spans:
+        if count == 0:
+            continue
+
+        # Source node indices of the rectangle, as a (h, w) array.
+        u = np.add.outer(
+            np.arange(r0, r1, dtype=index_dtype) * W,
+            np.arange(c0, c1, dtype=index_dtype),
         )
 
-        u = (R_src[valid] * W + C_src[valid]).ravel()
-        v = (R_dst[valid] * W + C_dst[valid]).ravel()
+        # The neighbor is a constant offset away in the flattened layout.
+        linear_offset = dr * W + dc
 
-        # Edge cost = average of the costs of both endpoint pixels
-        edge_cost = (cost_flat[u] + cost_flat[v]) / 2.0
+        # Edge cost = average of the costs of both endpoint pixels.
+        src_costs = cost_map[r0:r1, c0:c1]
+        dst_costs = cost_map[r0 + dr:r1 + dr, c0 + dc:c1 + dc]
+        edge_cost = (src_costs + dst_costs) * 0.5
 
         # Extra weighting for diagonal edges
-        if is_diag:
+        if dr != 0 and dc != 0:
             edge_cost = edge_cost * diagonal_weight
 
-        rows.append(u)
-        cols.append(v)
-        data.append(edge_cost)
+        end = pos + count
+        rows[pos:end] = u.ravel()
+        cols[pos:end] = u.ravel() + linear_offset
+        data[pos:end] = edge_cost.ravel()
+        pos = end
 
-    rows = np.concatenate(rows)
-    cols = np.concatenate(cols)
-    data = np.concatenate(data)
-
-    graph = sparse.csr_matrix((data, (rows, cols)), shape=(N, N))
-    return graph
+    return sparse.csr_matrix((data, (rows, cols)), shape=(N, N))
 
 
 def pixel_to_node(r: int, c: int, W: int) -> int:
