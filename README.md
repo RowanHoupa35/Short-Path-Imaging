@@ -1,6 +1,31 @@
 # Shortest-Path Imaging — Contour Segmentation via Graph Optimization
 
+[![tests](https://github.com/RowanHoupa35/Short-Path-Imaging/actions/workflows/tests.yml/badge.svg)](https://github.com/RowanHoupa35/Short-Path-Imaging/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+
 > **Context**: This project implements object contour segmentation in images by modeling the problem as a **shortest path in a pixel graph**. This approach is directly inspired by graph-based optimization segmentation methods used in medical imaging (MRI, retinal imaging).
+
+---
+
+## Results
+
+A contour traced around a lemon with four anchor points. The optimizer follows
+the object's edge; the naive polyline through the *same* anchors cuts straight
+across it.
+
+![Closed contour on a lemon](docs/figures/04_comparison_lemon.png)
+
+The same idea on an axial brain MRI slice — two clicks, and the path wraps
+around the skull rather than crossing the brain:
+
+![Dijkstra vs straight line on an MRI slice](docs/figures/03_comparison_mri.png)
+
+Under the hood, the image gradient becomes a cost map where edges are cheap
+(dark) and flat regions are expensive (bright):
+
+![Gradient map](docs/figures/01_gradient.png)
+![Cost map with the optimal path](docs/figures/02_cost_map_path.png)
 
 ---
 
@@ -10,7 +35,7 @@ Each pixel $(i, j)$ of an image is modeled as a **node** in a grid graph. Two ne
 
 $$w(u, v) = e^{-\alpha \, |\nabla I|}$$
 
-A strong gradient signals an **edge** between two regions, so its cost is low. Dijkstra finds the minimum-cost path between two pixels clicked by the user — this path naturally follows the object's contours.
+A strong gradient signals an **edge** between two regions, so its cost is low. Dijkstra finds the minimum-cost path between two pixels chosen by the user — this path naturally follows the object's contours.
 
 This mechanism is a special case of **Live Wire / Intelligent Scissors** methods, used in medical annotation software such as ITK-SNAP.
 
@@ -20,18 +45,21 @@ This mechanism is a special case of **Live Wire / Intelligent Scissors** methods
 
 ```
 shortest-path-imaging/
-├── data/                    # Test images (fruits, MRI) — see generate_test_images.py
+├── data/                    # Test images (fruits, MRI, synthetic)
+│   └── ATTRIBUTIONS.md      # Author and licence of every bundled image
+├── docs/figures/            # Figures used in this README
 ├── src/
-│   ├── cost_map.py          # Image loading + gradient map + cost map
+│   ├── cost_map.py          # Image loading + gradient map + cost map + downscaling
 │   ├── graph_builder.py     # Weighted grid graph (scipy.sparse CSR)
-│   ├── pathfinder.py        # Dijkstra, multi-waypoints, naive reference path
+│   ├── pathfinder.py        # Dijkstra, search-tree reuse, path metrics
+│   ├── interactive.py       # Real-time live-wire selection (matplotlib)
 │   └── visualizer.py        # Figures 1, 2, 3
-├── tests/                   # Pytest suite (cost_map, graph_builder, pathfinder)
-├── main.py                  # Interactive interface (mouse clicks)
-├── generate_test_images.py  # (Re)generates the images in data/
-├── conftest.py               # Pytest config (makes src/ importable)
+├── tests/                   # Pytest suite (92 tests)
+├── main.py                  # CLI: interactive and headless modes
+├── generate_test_images.py  # (Re)generates data/ and its credits
+├── pyproject.toml           # pytest + ruff configuration
 ├── requirements.txt
-├── requirements-dev.txt     # requirements.txt + pytest
+├── requirements-dev.txt     # requirements.txt + pytest, ruff, pooch
 ├── LICENSE
 └── README.md
 ```
@@ -40,7 +68,7 @@ shortest-path-imaging/
 
 ## Installation
 
-Requirements: Python ≥ 3.9.
+Requirements: Python ≥ 3.10.
 
 ```bash
 git clone https://github.com/RowanHoupa35/Short-Path-Imaging.git
@@ -53,34 +81,75 @@ pip install -r requirements.txt
 pip install -r requirements-dev.txt
 ```
 
-Test images are already included in `data/`. To regenerate them (or add more via `skimage.data` / Wikimedia Commons):
+Test images are already included in `data/`. To regenerate them:
 
 ```bash
-python generate_test_images.py
+python generate_test_images.py            # MRI + synthetic + Wikimedia photos
+python generate_test_images.py --offline  # skip the downloads
 ```
 
 ---
 
 ## Usage
 
-> There is no default image: `--image` is required.
+### Interactive mode (live-wire)
 
 ```bash
-# Launch the interactive interface (click 2 points, close the window to confirm)
-python main.py --image data/fruits/apple.jpg
+python main.py --image data/mri/brain_axial_05.png
+```
 
-# With stronger smoothing and figure export
-python main.py --image data/mri/brain_axial_00.png --sigma 2.0 --save-figures results/
+The contour **snaps to edges under the cursor in real time**. One Dijkstra run
+per anchor gives the entire shortest-path tree, so previewing a path to any
+pixel costs a pointer walk rather than a new graph search.
 
-# Multi-waypoint mode (contour guided by several intermediate points)
-python main.py --image data/fruits/orange.jpg --waypoints
+| Input | Action |
+|-------|--------|
+| left click | place an anchor (freezes the previewed segment) |
+| mouse move | live preview from the last anchor to the cursor |
+| `u` / `backspace` | undo the last anchor |
+| `c` | close the contour (link back to the first anchor) |
+| `enter` / right click | finish |
+| `escape` | clear everything |
 
-# 4-connectivity only (no diagonals)
-python main.py --image data/fruits/lemon.jpg --connectivity 4
+### Non-interactive mode
 
-# Ignore weak edges (shadows, noise) below this gradient threshold [0, 1]
+Pass the endpoints and no window opens — useful for scripting, CI and
+regenerating the figures above:
+
+```bash
+# Two endpoints, figures exported, no display
+python main.py --image data/mri/brain_axial_05.png \
+    --src 60,60 --dst 200,190 --save-figures results/ --no-show
+
+# Closed contour through four anchors
+python main.py --image data/fruits/lemon.jpg --sigma 2.0 \
+    --src 155,340 --via 305,500 --via 460,340 --via 305,180 --dst 155,340 \
+    --save-figures results/ --no-show
+
+# Ignore weak edges (shadows, noise) below a gradient threshold
 python main.py --image data/mri/brain_axial_03.png --grad-threshold 0.15
 ```
+
+Coordinates are `ROW,COL` **in the original image**, and are remapped
+automatically when `--max-size` downscales it.
+
+### Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--image PATH` | *required* | Input image (PNG, JPEG, TIFF; 8/16-bit, grayscale, RGB or RGBA) |
+| `--sigma FLOAT` | `1.5` | Gaussian smoothing before the gradient |
+| `--alpha FLOAT` | `8.0` | Edge sensitivity: `cost = exp(-alpha * grad)` |
+| `--grad-threshold FLOAT` | `0.0` | Ignore normalized gradients below this value |
+| `--connectivity {4,8}` | `8` | Grid connectivity |
+| `--max-size INT` | `1536` | Downscale the largest side; `0` disables it |
+| `--src ROW,COL` | — | Start pixel (skips the interactive window) |
+| `--dst ROW,COL` | — | End pixel (requires `--src`) |
+| `--via ROW,COL` | — | Intermediate waypoint, repeatable |
+| `--save-figures DIR` | — | Export the figures to this directory |
+| `--dpi INT` | `300` | Resolution of the exported figures |
+| `--no-compare` | off | Skip the comparison figure |
+| `--no-show` | off | Never open a window (headless) |
 
 ---
 
@@ -90,7 +159,20 @@ python main.py --image data/mri/brain_axial_03.png --grad-threshold 0.15
 |--------|-------------|
 | **Fig 1** | Original image + Sobel gradient map |
 | **Fig 2** | Cost map $w = e^{-\alpha \|\nabla I\|}$ with the Dijkstra path overlaid |
-| **Fig 3** | Dijkstra vs straight line (Bresenham) comparison with cumulative costs |
+| **Fig 3** | Dijkstra vs naive polyline, scored on the metric Dijkstra minimizes |
+
+### A note on the comparison
+
+Two numbers are reported for every path:
+
+- **path cost** — the sum of the traversed edge weights, *i.e.* exactly the
+  objective Dijkstra minimizes (diagonal steps included).
+- **mean cost per pixel** — length-independent, so it answers "did this path
+  stay on edges?" without rewarding whichever path happens to be shorter.
+
+The naive baseline is a Bresenham polyline through the **same waypoints**.
+Comparing a multi-waypoint contour against a single straight segment would
+penalize the optimizer for detours the user explicitly asked for.
 
 ---
 
@@ -99,30 +181,54 @@ python main.py --image data/mri/brain_axial_03.png --grad-threshold 0.15
 ```
 Image (PNG/JPEG/TIFF)
     │
-    ▼ load_image()          → grayscale [0, 1]
+    ▼ load_image()            → grayscale [0, 1]
     │
-    ▼ compute_gradient_map()→ Sobel after Gaussian smoothing (σ)
+    ▼ downscale_to_max_size() → bounded pixel count (--max-size)
     │
-    ▼ compute_cost_map()    → w = exp(-α · |∇I|)
+    ▼ compute_gradient_map()  → Sobel after Gaussian smoothing (σ)
     │
-    ▼ build_graph()         → sparse CSR matrix (4- or 8-connectivity)
+    ▼ compute_cost_map()      → w = exp(-α · |∇I|)
     │
-    ▼ dijkstra()            → scipy.sparse.csgraph.shortest_path
+    ▼ build_graph()           → sparse CSR matrix (4- or 8-connectivity)
     │
-    ▼ find_path()           → list of pixels (row, col)
+    ▼ dijkstra_from()         → full shortest-path tree from one anchor
     │
-    ▼ visualizer            → 3 high-resolution figures
+    ▼ path_from_predecessors()→ list of pixels (row, col), reused per mouse move
+    │
+    ▼ visualizer              → 3 high-resolution figures
 ```
+
+---
+
+## Performance and memory
+
+The graph holds **one node per pixel**, so memory grows linearly with the pixel
+count. Measured on an Apple Silicon laptop, 8-connectivity:
+
+| Image size | Pixels | Edges | Graph build | Dijkstra |
+|-----------|--------|-------|-------------|----------|
+| 256 × 256 | 0.1 Mpx | 0.3 M | 0.00 s | 0.01 s |
+| 512 × 512 | 0.3 Mpx | 1.0 M | 0.01 s | 0.05 s |
+| 1024 × 1024 | 1.0 Mpx | 4.2 M | 0.04 s | 0.24 s |
+| 1536 × 1536 | 2.4 Mpx | 9.4 M | 0.08 s | 0.67 s |
+| 2048 × 2048 | 4.2 Mpx | 16.8 M | 0.24 s | 1.35 s |
+
+A full-resolution 8 Mpx photograph builds a 32 M-edge graph and peaks near
+3 GB of RAM, which is why `--max-size` defaults to 1536 px. Pass `--max-size 0`
+to work at native resolution.
 
 ---
 
 ## Tests
 
-Pytest suite covering `cost_map`, `graph_builder`, and `pathfinder` (value ranges, edge counts, edge cases, Dijkstra's behavior around a high-cost region, etc.):
+92 tests covering the cost map, the graph builder, the pathfinder, the
+live-wire interaction (driven by synthetic matplotlib events) and the CLI
+end to end:
 
 ```bash
 pip install -r requirements-dev.txt
-pytest tests/ -v
+pytest          # configuration lives in pyproject.toml
+ruff check .    # lint
 ```
 
 ---
@@ -137,18 +243,26 @@ This implementation is a practical introduction to graph-based segmentation meth
 
 The conceptual bridge is direct: minimizing a cost over a pixel graph amounts to solving a discrete optimization problem on a grid structure — the foundation of graph-based medical segmentation approaches.
 
+### Going further
+
+The bundled MRI slices come from `skimage.data.brain()`. To try the method on
+real research datasets, see [BraTS](https://www.med.upenn.edu/cbica/brats/)
+(brain tumour MRI) or [DRIVE](https://drive.grand-challenge.org/) (retinal
+vessel segmentation) — both require registration and are **not** redistributed
+here.
+
 ---
 
-## Suggested test images
+## Image credits
 
-| Image | Source | Purpose |
-|-------|--------|---------|
-| Fruit photo | local | Quick algorithm validation |
-| Brain MRI slice | [BraTS](https://www.med.upenn.edu/cbica/brats/) | Medical segmentation |
-| Retina image | [DRIVE dataset](https://drive.grand-challenge.org/) | Vascular segmentation |
+Every image in `data/` is documented in [data/ATTRIBUTIONS.md](data/ATTRIBUTIONS.md)
+with its author, source and licence. The Wikimedia Commons photographs are
+CC0, CC BY 2.0 or CC BY-SA 3.0; the latter two **require attribution**, so keep
+that file alongside the images if you redistribute them.
 
 ---
 
 ## License
 
-Distributed under the MIT License — see [LICENSE](LICENSE).
+The source code is distributed under the MIT License — see [LICENSE](LICENSE).
+The bundled images keep their own licences (see above).
