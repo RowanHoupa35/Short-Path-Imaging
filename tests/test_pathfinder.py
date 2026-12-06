@@ -1,7 +1,10 @@
+import json
+
 import numpy as np
 import pytest
 from scipy import sparse
 
+import src.pathfinder as pathfinder
 from src.graph_builder import build_graph, pixel_to_node
 from src.pathfinder import (
     check_pixel,
@@ -60,7 +63,7 @@ def test_find_path_avoids_high_cost_region():
     H, W = 5, 5
     cost_map = np.ones((H, W))
     cost_map[2, :] = 50.0  # costly horizontal wall in the middle, except one gap
-    cost_map[2, 4] = 1.0   # opening on the right
+    cost_map[2, 4] = 1.0  # opening on the right
 
     graph = build_graph(cost_map, connectivity=4)
     path = find_path(graph, (0, 0), (4, 0), (H, W))
@@ -239,3 +242,112 @@ def test_straight_line_multipoint_visits_every_waypoint():
 
     for waypoint in waypoints:
         assert waypoint in path
+
+
+@pytest.mark.parametrize(
+    ("num_waypoints", "expected_calls"),
+    [(2, 1), (3, 1), (4, 2), (5, 2), (6, 3)],
+)
+def test_find_path_multipoint_halves_dijkstra_runs(monkeypatch, num_waypoints, expected_calls):
+    """On an undirected graph, k segments require only ceil(k / 2) Dijkstra runs."""
+    rng = np.random.default_rng(7)
+    cost_map = rng.uniform(0.1, 1.0, size=(10, 10))
+    graph = build_graph(cost_map, connectivity=8)
+
+    calls = {"n": 0}
+    original = pathfinder.dijkstra_from
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pathfinder, "dijkstra_from", counting)
+
+    ring = [(1, 1), (1, 8), (8, 8), (8, 1), (1, 1), (4, 4)][:num_waypoints]
+    full = find_path_multipoint(graph, ring, (10, 10))
+
+    assert calls["n"] == expected_calls
+    assert full[0] == ring[0]
+    assert full[-1] == ring[-1]
+    for wp in ring:
+        assert wp in full
+    # Edge cost must match summing pairwise independent optimal runs.
+    expected_cost = sum(
+        path_edge_cost(cost_map, find_path(graph, a, b, (10, 10)))
+        for a, b in zip(ring, ring[1:], strict=False)
+    )
+    assert path_edge_cost(cost_map, full) == pytest.approx(expected_cost)
+
+
+def test_returned_path_uses_plain_python_ints_for_json():
+    graph = build_graph(np.ones((6, 6)), connectivity=8)
+    path = find_path(graph, (0, 0), (5, 5), (6, 6))
+    assert all(type(r) is int and type(c) is int for r, c in path)
+    assert json.loads(json.dumps(path))[0] == [0, 0]
+
+
+def test_dijkstra_from_rejects_mismatched_graph_shape():
+    graph = build_graph(np.ones((4, 4)), connectivity=4)
+    with pytest.raises(ValueError, match="Graph shape"):
+        dijkstra_from(graph, (0, 0), (3, 3))
+
+
+def test_path_from_predecessors_detects_cycle():
+    # Node 1 -> 2 -> 1 forms a cycle that never reaches src 0.
+    pred = np.array([-9999, 2, 1, 0], dtype=np.int32)
+    with pytest.raises(ValueError, match="Cycle detected"):
+        path_from_predecessors(pred, (0, 0), (0, 1), (1, 4))
+
+
+def test_straight_line_4_connectivity_is_strictly_orthogonal_and_fair():
+    """Regression: under --connectivity 4, Dijkstra must never cost more than
+    the naive baseline on a uniform map."""
+    cm = np.ones((15, 15))
+    g4 = build_graph(cm, connectivity=4)
+    p_dijkstra = find_path(g4, (0, 0), (10, 10), (15, 15))
+    p_naive = straight_line_path((0, 0), (10, 10), connectivity=4)
+
+    for (r0, c0), (r1, c1) in zip(p_naive, p_naive[1:], strict=False):
+        assert abs(r1 - r0) + abs(c1 - c0) == 1
+
+    assert path_edge_cost(cm, p_dijkstra) <= path_edge_cost(cm, p_naive) + 1e-12
+    assert path_edge_cost(cm, p_naive) == pytest.approx(20.0)
+
+
+def test_path_edge_cost_matches_dijkstra_with_direction_weight():
+    rng = np.random.default_rng(11)
+    cm = rng.uniform(0.1, 1.0, size=(8, 8))
+    angles = rng.uniform(0, np.pi, size=(8, 8))
+    unit_gr, unit_gc = np.cos(angles), np.sin(angles)
+    mag = rng.uniform(0.0, 1.0, size=(8, 8))
+
+    graph = build_graph(
+        cm,
+        connectivity=8,
+        grad_unit=(unit_gr, unit_gc),
+        grad_magnitude=mag,
+        direction_weight=0.4,
+    )
+    src, dst = (0, 0), (7, 7)
+    dist, _ = dijkstra_from(graph, src, (8, 8))
+    path = find_path(graph, src, dst, (8, 8))
+
+    measured = path_edge_cost(
+        cm,
+        path,
+        grad_unit=(unit_gr, unit_gc),
+        grad_magnitude=mag,
+        direction_weight=0.4,
+    )
+    assert measured == pytest.approx(dist[pixel_to_node(*dst, 8)])
+
+
+def test_path_edge_cost_rejects_non_adjacent_jump():
+    with pytest.raises(ValueError, match="Non-adjacent"):
+        path_edge_cost(np.ones((5, 5)), [(0, 0), (3, 3)])
+
+
+def test_mean_pixel_cost_does_not_double_count_closed_endpoint():
+    cm = np.array([[1.0, 0.2], [0.2, 0.2]])
+    closed = [(0, 0), (0, 1), (1, 1), (1, 0), (0, 0)]
+    assert mean_pixel_cost(cm, closed) == pytest.approx((1.0 + 0.2 + 0.2 + 0.2) / 4.0)

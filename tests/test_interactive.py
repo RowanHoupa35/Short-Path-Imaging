@@ -218,3 +218,96 @@ def test_clicks_after_finishing_are_ignored(selector):
     click(selector, 5, 5)
 
     assert selector.anchors == [(1, 1)]
+
+
+def test_undo_after_close_reopens_without_desync_or_jumps(selector, monkeypatch):
+    """Regression: pressing `u` after `c` must reopen cleanly keeping all anchors
+    and without breaking segment continuity on subsequent clicks."""
+    click(selector, 1, 1)
+    click(selector, 1, 9)
+    click(selector, 9, 9)
+    press(selector, "c")
+
+    assert selector.closed
+    assert selector.waypoints == [(1, 1), (1, 9), (9, 9), (1, 1)]
+    assert len(selector.segments) == 3
+
+    calls = {"n": 0}
+    orig = interactive.dijkstra_from
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(interactive, "dijkstra_from", counting)
+
+    # First undo reopens the contour and reuses the existing tree rooted at (9, 9).
+    press(selector, "u")
+    assert not selector.closed
+    assert not selector.finished
+    assert selector.anchors == [(1, 1), (1, 9), (9, 9)]
+    assert selector.waypoints == [(1, 1), (1, 9), (9, 9)]
+    assert len(selector.segments) == 2
+    assert selector.segments[-1][-1] == (9, 9)
+    assert calls["n"] == 0
+
+    # Adding another anchor afterwards produces a fully connected path.
+    click(selector, 9, 2)
+    path = selector.path
+    for (r0, c0), (r1, c1) in zip(path, path[1:], strict=False):
+        assert max(abs(r1 - r0), abs(c1 - c0)) == 1
+
+    # Another undo pops (9, 2) cleanly.
+    press(selector, "u")
+    assert selector.anchors == [(1, 1), (1, 9), (9, 9)]
+    assert len(selector.segments) == 2
+
+
+def test_middle_click_is_ignored(selector):
+    click(selector, 3, 3, button=2)
+    assert selector.anchors == []
+
+
+def test_click_ignored_when_toolbar_zoom_or_pan_is_active(selector):
+    from contextlib import nullcontext
+
+    class FakeToolbar:
+        mode = "zoom rect"
+
+        def _wait_cursor_for_draw_cm(self):
+            return nullcontext()
+
+    selector.ax.figure.canvas.toolbar = FakeToolbar()
+    click(selector, 4, 4, button=1)
+    assert selector.anchors == []
+
+    selector.ax.figure.canvas.toolbar.mode = ""
+    click(selector, 4, 4, button=1)
+    assert selector.anchors == [(4, 4)]
+
+
+def test_close_key_ignored_after_finish(selector):
+    click(selector, 1, 1)
+    click(selector, 1, 9)
+    click(selector, 9, 9)
+    press(selector, "enter")
+    press(selector, "c")
+
+    assert selector.finished
+    assert not selector.closed
+
+
+def test_keymap_back_is_disabled_during_selection_and_restored():
+    orig_back = list(matplotlib.rcParams["keymap.back"])
+    matplotlib.rcParams["keymap.back"] = ["left", "c", "backspace"]
+    try:
+        graph = build_graph(np.ones((6, 6)), connectivity=8)
+        fig, ax = plt.subplots()
+        sel = LiveWireSelector(ax, graph, (6, 6))
+        assert "c" not in matplotlib.rcParams["keymap.back"]
+        assert "backspace" not in matplotlib.rcParams["keymap.back"]
+        sel.disconnect()
+        assert matplotlib.rcParams["keymap.back"] == ["left", "c", "backspace"]
+        plt.close(fig)
+    finally:
+        matplotlib.rcParams["keymap.back"] = orig_back

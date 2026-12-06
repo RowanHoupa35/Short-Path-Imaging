@@ -1,8 +1,10 @@
+import math
+
 import numpy as np
 import pytest
 from scipy.sparse.csgraph import dijkstra as scipy_dijkstra
 
-from src.graph_builder import build_graph, node_to_pixel, pixel_to_node
+from src.graph_builder import DIAGONAL_WEIGHT, build_graph, node_to_pixel, pixel_to_node
 
 
 def test_pixel_to_node_and_back_roundtrip():
@@ -95,3 +97,65 @@ def test_build_graph_undirected_dijkstra_is_symmetric():
     dist_from_b = scipy_dijkstra(graph, directed=False, indices=node_b)
 
     assert dist_from_a[node_b] == pytest.approx(dist_from_b[node_a])
+
+
+def test_diagonal_weight_is_exact_sqrt_two():
+    assert DIAGONAL_WEIGHT == pytest.approx(math.sqrt(2.0), rel=1e-15)
+
+
+@pytest.mark.parametrize(
+    "bad_cost",
+    [
+        np.ones((3,)),
+        np.ones((0, 3)),
+        np.array([[1.0, -0.1], [0.5, 0.5]]),
+        np.array([[1.0, np.nan], [0.5, 0.5]]),
+        np.array([[1.0, np.inf], [0.5, 0.5]]),
+    ],
+)
+def test_build_graph_rejects_invalid_cost_map(bad_cost):
+    with pytest.raises(ValueError):
+        build_graph(bad_cost)
+
+
+def test_build_graph_rejects_invalid_weights_and_grad_shapes():
+    cm = np.ones((3, 3))
+    with pytest.raises(ValueError):
+        build_graph(cm, diagonal_weight=0.0)
+    with pytest.raises(ValueError):
+        build_graph(cm, direction_weight=-0.5)
+    with pytest.raises(ValueError):
+        build_graph(cm, grad_unit=(np.zeros((2, 2)), np.zeros((3, 3))), direction_weight=0.5)
+    with pytest.raises(ValueError):
+        build_graph(cm, grad_magnitude=np.zeros((2, 2)), direction_weight=0.5)
+
+
+def test_direction_weight_penalizes_crossing_edge_orthogonally():
+    """On a vertical edge (gradient along cols), stepping vertically (tangent)
+    must stay cheaper than stepping horizontally (crossing the edge)."""
+    cm = np.full((3, 3), 0.2)
+    unit_gr = np.zeros((3, 3))
+    unit_gc = np.ones((3, 3))  # gradient points across columns -> vertical edge
+    mag = np.ones((3, 3))
+
+    graph = build_graph(
+        cm,
+        connectivity=4,
+        grad_unit=(unit_gr, unit_gc),
+        grad_magnitude=mag,
+        direction_weight=0.5,
+    )
+    center = pixel_to_node(1, 1, 3)
+    up = pixel_to_node(0, 1, 3)  # tangent to edge
+    left = pixel_to_node(1, 0, 3)  # crosses edge orthogonally
+
+    w_tangent = graph[center, up] if graph[center, up] != 0 else graph[up, center]
+    w_cross = graph[center, left] if graph[center, left] != 0 else graph[left, center]
+
+    assert w_tangent == pytest.approx(0.2)
+    assert w_cross == pytest.approx(0.7)
+
+    # Remains symmetric under undirected Dijkstra.
+    d_from_0 = scipy_dijkstra(graph, directed=False, indices=0)
+    d_from_8 = scipy_dijkstra(graph, directed=False, indices=8)
+    assert d_from_0[8] == pytest.approx(d_from_8[0])

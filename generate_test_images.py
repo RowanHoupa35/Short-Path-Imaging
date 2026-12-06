@@ -1,7 +1,8 @@
 """
 generate_test_images.py — (Re)generates the images in data/.
 
-  data/mri/       10 axial T1 slices from skimage.data.brain() (no network)
+  data/ct/        10 axial head CT slices from skimage.data.brain()
+                  (fetched via pooch on first run, then cached locally)
   data/synthetic/ a synthetic disc, always available, used as an offline demo
   data/fruits/    photographs downloaded from Wikimedia Commons
 
@@ -14,14 +15,16 @@ compliant.
 Usage
 -----
     python generate_test_images.py            # everything
-    python generate_test_images.py --offline  # skip the downloads
+    python generate_test_images.py --offline  # skip Wikimedia downloads
 """
 
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -30,11 +33,11 @@ from pathlib import Path
 
 import numpy as np
 from skimage import data as skdata
-from skimage.io import imsave
+from skimage.io import imread, imsave
 from skimage.transform import resize
 
 ROOT = Path(__file__).parent / "data"
-ROOT_MRI = ROOT / "mri"
+ROOT_CT = ROOT / "ct"
 ROOT_FRUITS = ROOT / "fruits"
 ROOT_SYNTHETIC = ROOT / "synthetic"
 ATTRIBUTIONS = ROOT / "ATTRIBUTIONS.md"
@@ -56,14 +59,25 @@ FRUIT_FILES = {
     "lemon.jpg": "Lemons.jpg",
 }
 
+LICENCE_URLS = {
+    "CC BY 2.0": "https://creativecommons.org/licenses/by/2.0/",
+    "CC BY-SA 3.0": "https://creativecommons.org/licenses/by-sa/3.0/",
+    "CC BY 4.0": "https://creativecommons.org/licenses/by/4.0/",
+    "CC BY-SA 4.0": "https://creativecommons.org/licenses/by-sa/4.0/",
+}
 
-def _strip_html(text: str) -> str:
-    return re.sub(r"<[^>]+>", "", str(text)).strip()
+
+def _clean_metadata_text(text: str) -> str:
+    """Strips HTML tags, unescapes entities, collapses whitespace and escapes `|`."""
+    no_tags = re.sub(r"<[^>]+>", " ", str(text))
+    unescaped = html.unescape(no_tags)
+    collapsed = re.sub(r"\s+", " ", unescaped).strip()
+    return collapsed.replace("|", r"\|")
 
 
-def fetch_commons_metadata(titles: list[str]) -> dict[str, dict]:
+def fetch_commons_metadata(titles: list[str]) -> dict[str, dict[str, str]]:
     """
-    Returns {file title: {url, licence, author, description_url}} from the API.
+    Returns ``{requested title: {url, licence, licence_url, author, description_url}}``.
 
     `url` points at a MAX_SIZE-wide thumbnail rather than the original file:
     Wikimedia rate-limits bulk downloads of full-resolution originals, and
@@ -83,20 +97,34 @@ def fetch_commons_metadata(titles: list[str]) -> dict[str, dict]:
     with urllib.request.urlopen(request, timeout=30) as response:
         payload = json.load(response)
 
-    metadata = {}
-    for page in payload.get("query", {}).get("pages", {}).values():
+    query_data = payload.get("query", {})
+    normalized_map: dict[str, str] = {}
+    for item in query_data.get("normalized", []):
+        from_t = item["from"].removeprefix("File:")
+        to_t = item["to"].removeprefix("File:")
+        normalized_map[to_t] = from_t
+
+    metadata: dict[str, dict[str, str]] = {}
+    for page in query_data.get("pages", {}).values():
         info = page.get("imageinfo")
         if not info:
             continue
         extra = info[0].get("extmetadata", {})
-        metadata[page["title"].removeprefix("File:")] = {
-            # thumburl is a server-side rendition capped at MAX_SIZE; falling
-            # back to the original only if the thumbnailer declines.
-            "url": info[0].get("thumburl") or info[0]["url"],
-            "description_url": info[0].get("descriptionurl", ""),
-            "licence": _strip_html(extra.get("LicenseShortName", {}).get("value", "unknown")),
-            "author": _strip_html(extra.get("Artist", {}).get("value", "unknown")),
+        canonical_title = page["title"].removeprefix("File:")
+        licence = _clean_metadata_text(extra.get("LicenseShortName", {}).get("value", "unknown"))
+        licence_url = str(extra.get("LicenseUrl", {}).get("value", "")).strip()
+        if not licence_url:
+            licence_url = LICENCE_URLS.get(licence, "")
+        entry = {
+            "url": str(info[0].get("thumburl") or info[0]["url"]),
+            "description_url": str(info[0].get("descriptionurl", "")),
+            "licence": licence,
+            "licence_url": licence_url,
+            "author": _clean_metadata_text(extra.get("Artist", {}).get("value", "unknown")),
         }
+        metadata[canonical_title] = entry
+        if canonical_title in normalized_map:
+            metadata[normalized_map[canonical_title]] = entry
     return metadata
 
 
@@ -106,7 +134,8 @@ def _read_url(url: str, attempts: int = 4) -> bytes:
         request = urllib.request.Request(url, headers=HEADERS)
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
-                return response.read()
+                data: bytes = response.read()
+                return data
         except urllib.error.HTTPError as error:
             if error.code != 429 or attempt == attempts:
                 raise
@@ -117,30 +146,43 @@ def _read_url(url: str, attempts: int = 4) -> bytes:
 
 
 def download_and_shrink(url: str, destination: Path) -> None:
-    """Downloads an image and stores it downscaled to MAX_SIZE."""
-    destination.write_bytes(_read_url(url))
+    """
+    Downloads an image into a temporary file, validates it with ``imread``,
+    downscales to ``MAX_SIZE`` if needed, and atomically replaces ``destination``.
+    """
+    raw = _read_url(url)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=destination.parent, suffix=destination.suffix, delete=False
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        tmp.write(raw)
 
-    from skimage.io import imread
+    try:
+        image = imread(tmp_path)
+        longest = max(image.shape[:2])
+        if longest > MAX_SIZE:
+            scale = MAX_SIZE / longest
+            shape = (max(1, round(image.shape[0] * scale)), max(1, round(image.shape[1] * scale)))
+            resized = resize(image, shape, anti_aliasing=True, preserve_range=True)
+            uint8_img = np.clip(np.round(resized), 0, 255).astype(np.uint8)
+            imsave(str(tmp_path), uint8_img, quality=92)
+        tmp_path.replace(destination)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
-    image = imread(destination)
-    longest = max(image.shape[:2])
-    if longest > MAX_SIZE:
-        scale = MAX_SIZE / longest
-        shape = (round(image.shape[0] * scale), round(image.shape[1] * scale))
-        image = resize(image, shape, anti_aliasing=True, preserve_range=True)
-        imsave(destination, image.astype(np.uint8), quality=92)
 
-
-def write_attributions(entries: dict[str, dict]) -> None:
+def write_attributions(entries: dict[str, dict[str, str]]) -> None:
     """Writes data/ATTRIBUTIONS.md, required by the CC BY / CC BY-SA licences."""
     lines = [
         "# Image credits",
         "",
         "Generated by `generate_test_images.py`. Do not edit by hand.",
         "",
-        "## data/mri/",
+        "## data/ct/",
         "",
-        "`brain_axial_*.png` — 10 axial T1 slices from `skimage.data.brain()`,",
+        "`brain_axial_*.png` — 10 axial head CT slices from `skimage.data.brain()`,",
         "a subset of the University of North Carolina Volume Rendering Test Data Set.",
         "See the scikit-image documentation for the full provenance.",
         "",
@@ -150,29 +192,32 @@ def write_attributions(entries: dict[str, dict]) -> None:
         "",
         "## data/fruits/",
         "",
-        "Photographs from Wikimedia Commons, downscaled to "
-        f"{MAX_SIZE} px on the largest side.",
-        "The licences below require attribution; keep this file with the images.",
+        f"Photographs from Wikimedia Commons, downscaled to {MAX_SIZE} px on the largest side.",
+        "The licences below require attribution (and indication of changes made, here",
+        "downscaling); keep this file with the images.",
         "",
         "| File | Source | Author | Licence |",
         "|------|--------|--------|---------|",
     ]
     for local_name, meta in sorted(entries.items()):
+        lic = meta["licence"]
+        lic_url = meta.get("licence_url") or LICENCE_URLS.get(lic, "")
+        lic_cell = f"[{lic}]({lic_url})" if lic_url else lic
         lines.append(
             f"| `{local_name}` | [{meta['title']}]({meta['description_url']}) "
-            f"| {meta['author']} | {meta['licence']} |"
+            f"| {meta['author']} | {lic_cell} |"
         )
     lines.append("")
     ATTRIBUTIONS.write_text("\n".join(lines), encoding="utf-8")
     print(f"\n  Credits written -> {ATTRIBUTIONS}")
 
 
-def generate_mri() -> None:
-    print("=== MRI (skimage.data.brain) ===")
-    ROOT_MRI.mkdir(parents=True, exist_ok=True)
+def generate_ct() -> None:
+    print("=== Head CT (skimage.data.brain) ===")
+    ROOT_CT.mkdir(parents=True, exist_ok=True)
     for i, slice_ in enumerate(skdata.brain()):
-        out = ROOT_MRI / f"brain_axial_{i:02d}.png"
-        imsave(str(out), slice_)
+        out = ROOT_CT / f"brain_axial_{i:02d}.png"
+        imsave(str(out), slice_, check_contrast=False)
         print(f"  {out.name}  {slice_.shape}  OK")
 
 
@@ -186,7 +231,7 @@ def generate_synthetic() -> None:
     disc = (rows - size // 2) ** 2 + (cols - size // 2) ** 2 < 90**2
     image[disc] = 60
     out = ROOT_SYNTHETIC / "disc.png"
-    imsave(str(out), image)
+    imsave(str(out), image, check_contrast=False)
     print(f"  {out.name}  {image.shape}  OK")
 
 
@@ -196,23 +241,25 @@ def generate_fruits() -> None:
 
     try:
         metadata = fetch_commons_metadata(list(FRUIT_FILES.values()))
-    except Exception as exc:  # noqa: BLE001 - network failures are expected offline
+    except Exception as exc:
         print(f"  Commons API unreachable ({exc}). Skipping the downloads.")
         print("  The images already in data/fruits/ are left untouched.")
         return
 
-    entries = {}
+    entries: dict[str, dict[str, str]] = {}
+    missing_credit = False
     for local_name, title in FRUIT_FILES.items():
         meta = metadata.get(title)
         if meta is None:
             print(f"  {local_name}  SKIPPED (no such file on Commons: {title})")
+            if (ROOT_FRUITS / local_name).exists():
+                missing_credit = True
             continue
         try:
             download_and_shrink(meta["url"], ROOT_FRUITS / local_name)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             print(f"  {local_name}  FAILED ({exc})")
             if (ROOT_FRUITS / local_name).exists():
-                # Keep crediting the copy already on disk: same source.
                 entries[local_name] = {**meta, "title": title}
             continue
         size_kb = (ROOT_FRUITS / local_name).stat().st_size // 1024
@@ -220,19 +267,28 @@ def generate_fruits() -> None:
         entries[local_name] = {**meta, "title": title}
         time.sleep(1)  # stay well under the Commons rate limit
 
-    if entries:
+    if entries and not missing_credit:
         write_attributions(entries)
+    elif missing_credit:
+        print("  Keeping existing ATTRIBUTIONS.md to avoid dropping credits for skipped files.")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--offline", action="store_true",
-        help="Skip the Wikimedia downloads (MRI and synthetic images only).",
+        "--offline",
+        action="store_true",
+        help="Skip the Wikimedia downloads (CT slices still require a local pooch cache).",
     )
     args = parser.parse_args()
 
-    generate_mri()
+    try:
+        generate_ct()
+    except Exception as exc:
+        if args.offline:
+            print(f"  CT slices unavailable offline without local pooch cache ({exc}).")
+        else:
+            raise
     generate_synthetic()
     if args.offline:
         print("\n=== Fruits skipped (--offline) ===")
