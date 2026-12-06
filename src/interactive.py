@@ -125,8 +125,8 @@ class LiveWireSelector:
         if self.finished:
             return
         # Ignore clicks while the matplotlib pan/zoom toolbar tool is active.
-        toolbar = getattr(self.ax.figure.canvas, "toolbar", None)
-        if toolbar is not None and getattr(toolbar, "mode", ""):
+        toolbar: Any = getattr(self.ax.figure.canvas, "toolbar", None)
+        if toolbar is not None and bool(getattr(toolbar, "mode", None)):
             return
         if event.button == 3:  # right click finishes
             self._finish()

@@ -19,12 +19,12 @@ from typing import Literal
 
 import numpy as np
 from scipy.ndimage import laplace
-from skimage import img_as_float
 from skimage.color import rgb2gray, rgb2lab, rgba2rgb
 from skimage.feature import canny
 from skimage.filters import gaussian, sobel_h, sobel_v
 from skimage.io import imread
 from skimage.transform import resize
+from skimage.util import img_as_float
 
 EdgeMode = Literal["none", "laplacian", "canny"]
 _MIN_COST = float(np.finfo(np.float64).tiny)
